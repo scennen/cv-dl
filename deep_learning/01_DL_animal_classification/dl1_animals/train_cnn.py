@@ -28,6 +28,33 @@ def set_seed(seed: int = 42):
         torch.cuda.manual_seed_all(seed)
 
 
+def save_artifacts_to_drive(files=(), dirs=()):
+    """Резервное копирование результатов на Google Drive (Colab).
+
+    Если Drive не подключён, просто пропускает — локальный запуск не ломается.
+    Перед запуском в Colab подключите Drive:
+        from google.colab import drive; drive.mount('/content/drive')
+    """
+    import shutil
+    drive_root = Path('/content/drive/MyDrive')
+    if not drive_root.is_dir():
+        print('Google Drive не подключён — артефакты остались локально.')
+        return
+    dest = drive_root / 'cv-dl' / ROOT.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in map(Path, files):
+        if path.exists():
+            shutil.copy2(path, dest / path.name)
+            print(f'Saved to Drive: {dest / path.name}')
+    for d in map(Path, dirs):
+        if d.exists():
+            target = dest / d.name
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(d, target)
+            print(f'Saved to Drive: {target}')
+
+
 class AnimalDataset(Dataset):
     def __init__(self, rows, transform=None):
         self.rows = rows
@@ -93,7 +120,16 @@ def main():
         random_state=42,
     )
 
-    transform = transforms.Compose([
+    train_transform = transforms.Compose([
+        transforms.Resize((144, 144)),
+        transforms.RandomCrop(128),
+        transforms.RandomHorizontalFlip(),
+        transforms.ColorJitter(brightness=0.2, contrast=0.2),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[
+                             0.229, 0.224, 0.225]),
+    ])
+    eval_transform = transforms.Compose([
         transforms.Resize((128, 128)),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[
@@ -101,9 +137,9 @@ def main():
     ])
 
     train_loader = DataLoader(AnimalDataset(
-        train_rows, transform), batch_size=32, shuffle=True)
+        train_rows, train_transform), batch_size=32, shuffle=True)
     val_loader = DataLoader(AnimalDataset(
-        val_rows, transform), batch_size=32, shuffle=False)
+        val_rows, eval_transform), batch_size=32, shuffle=False)
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = AnimalCNN(len(CLASS_NAMES)).to(device)
@@ -155,12 +191,15 @@ def main():
     with torch.no_grad():
         for file_name in test_files:
             image = Image.open(TEST_DIR / file_name).convert('RGB')
-            image = transform(image).unsqueeze(0).to(device)
+            image = eval_transform(image).unsqueeze(0).to(device)
             pred_idx = model(image).argmax(dim=1).item()
-            rows_out.append({'FILE_NAME': file_name, 'TARGET': pred_idx})
+            rows_out.append({'id': file_name, 'label': pred_idx})
 
+    # Формат по заданию: id,label (пример в README)
     pd.DataFrame(rows_out).to_csv(OUTPUT_CSV, index=False)
     print(f'Saved {len(rows_out)} predictions to {OUTPUT_CSV}')
+    save_artifacts_to_drive(
+        files=[OUTPUT_CSV, ROOT / 'animal_model.pth'])
 
 
 if __name__ == '__main__':

@@ -68,6 +68,10 @@ class SimpleCNN(nn.Module):
         self.bn4 = nn.BatchNorm2d(128)
 
         self.pool = nn.MaxPool2d(2)
+        # Приводим карту признаков к фиксированному размеру 4x4:
+        # при входе 32x32 после 4 пулингов остаётся 2x2,
+        # поэтому AdaptiveAvgPool обязателен, иначе размер не совпадёт с fc1.
+        self.adaptive_pool = nn.AdaptiveAvgPool2d((4, 4))
         self.dropout = nn.Dropout(0.25)
         self.fc1 = nn.Linear(128 * 4 * 4, 256)
         self.fc2 = nn.Linear(256, len(CLASSES))
@@ -77,6 +81,7 @@ class SimpleCNN(nn.Module):
         x = self.pool(torch.relu(self.bn2(self.conv2(x))))
         x = self.pool(torch.relu(self.bn3(self.conv3(x))))
         x = self.pool(torch.relu(self.bn4(self.conv4(x))))
+        x = self.adaptive_pool(x)
         x = x.view(x.size(0), -1)
         x = self.dropout(x)
         x = torch.relu(self.fc1(x))
@@ -190,7 +195,36 @@ def predict_test(model):
     return results_df
 
 
+def save_artifacts_to_drive(files=(), dirs=()):
+    """Резервное копирование результатов на Google Drive (Colab).
+
+    Если Drive не подключён, просто пропускает — локальный запуск не ломается.
+    Перед запуском в Colab подключите Drive:
+        from google.colab import drive; drive.mount('/content/drive')
+    """
+    import shutil
+    drive_root = Path('/content/drive/MyDrive')
+    if not drive_root.is_dir():
+        print('Google Drive не подключён — артефакты остались локально.')
+        return
+    dest = drive_root / 'cv-dl' / DATA_DIR.name
+    dest.mkdir(parents=True, exist_ok=True)
+    for path in map(Path, files):
+        if path.exists():
+            shutil.copy2(path, dest / path.name)
+            print(f'Saved to Drive: {dest / path.name}')
+    for d in map(Path, dirs):
+        if d.exists():
+            target = dest / d.name
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(d, target)
+            print(f'Saved to Drive: {target}')
+
+
 if __name__ == '__main__':
     set_seed()
     model = train_model()
     predict_test(model)
+    save_artifacts_to_drive(
+        files=[DATA_DIR / 'submission.csv', DATA_DIR / 'cnn_model.pth'])
