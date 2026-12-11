@@ -1,19 +1,22 @@
-# Классификация изображений животных по видам с помощью простой CNN на PyTorch
+# Transfer-learning classifier for the 14-species animal dataset.
 
+import argparse
+import json
+import random
 import sys
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.optim as optim
 from PIL import Image
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
+from torchvision.models import ResNet18_Weights, resnet18
 
-# ищем gdrive_utils.py в родительских папках, чтобы скрипт работал при любой глубине вложенности
 for parent in Path(__file__).resolve().parents:
     if (parent / 'gdrive_utils.py').exists():
         if str(parent) not in sys.path:
@@ -21,197 +24,309 @@ for parent in Path(__file__).resolve().parents:
         break
 from gdrive_utils import save_results_to_gdrive
 
-# пути к данным и итоговому файлу с предсказаниями
 ROOT = Path(__file__).resolve().parent
 TRAIN_DIR = ROOT / 'train'
 TEST_DIR = ROOT / 'test_new'
 OUTPUT_CSV = ROOT / 'submission.csv'
+MODEL_PATH = ROOT / 'animal_cv2_model.pth'
+MAPPING_PATH = ROOT / 'class_mapping.json'
 IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.bmp', '.webp'}
 
-# собираем названия классов (поддерживаем и подпапки, и плоскую структуру <class>_<id>.jpg)
-subdirs = sorted([p.name for p in TRAIN_DIR.iterdir() if p.is_dir()])
-if subdirs:
-    CLASS_NAMES = subdirs
-else:
-    CLASS_NAMES = sorted({
-        p.stem.split('_')[0]
-        for p in TRAIN_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
-    })
-CLASS_TO_IDX = {cls: idx for idx, cls in enumerate(CLASS_NAMES)}
-IDX_TO_CLASS = {v: k for k, v in CLASS_TO_IDX.items()}
 
-
-def set_seed(seed: int = 42):
-    # фиксируем seed для воспроизводимости результатов
+def set_seed(seed: int = 42) -> None:
+    random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
-# датасет для загрузки картинок животных и их меток
+def discover_classes():
+    if not TRAIN_DIR.is_dir():
+        raise FileNotFoundError(f'Training directory not found: {TRAIN_DIR}')
+    class_dirs = sorted(path.name for path in TRAIN_DIR.iterdir() if path.is_dir())
+    if class_dirs:
+        class_names = class_dirs
+    else:
+        class_names = sorted({
+            path.stem.split('_')[0]
+            for path in TRAIN_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTS
+        })
+    if len(class_names) < 2:
+        raise RuntimeError(f'Could not discover classes under {TRAIN_DIR}')
+
+    # The task notebook uses class_names.csv; using alphabetical indices instead
+    # can silently create a valid-looking submission with incorrect target IDs.
+    mapping_path = ROOT / 'class_names.csv'
+    if mapping_path.exists():
+        mapping_df = pd.read_csv(mapping_path)
+        name_column = 'name' if 'name' in mapping_df.columns else mapping_df.columns[0]
+        target_column = next(
+            (column for column in ('target', 'label', 'class_id')
+             if column in mapping_df.columns),
+            None,
+        )
+        if target_column is None:
+            raise ValueError(
+                f'{mapping_path} must have a target/label/class_id column'
+            )
+        try:
+            output_ids = {
+                str(row[name_column]): int(row[target_column])
+                for _, row in mapping_df.iterrows()
+            }
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'Class IDs in {mapping_path} must be integers') from exc
+        missing = sorted(set(class_names) - set(output_ids))
+        if missing:
+            raise ValueError(f'Classes missing from {mapping_path}: {missing}')
+        output_ids = {name: output_ids[name] for name in class_names}
+    else:
+        # Backwards-compatible fallback when the optional mapping file is absent.
+        output_ids = {name: idx for idx, name in enumerate(class_names)}
+        print('class_names.csv not found; submission IDs use sorted class names')
+
+    internal_ids = {name: idx for idx, name in enumerate(class_names)}
+    return class_names, internal_ids, output_ids
+
+
+def class_from_filename(stem: str, class_names):
+    # Longest-prefix matching also supports multiword classes such as sea_lion.
+    for class_name in sorted(class_names, key=len, reverse=True):
+        if stem == class_name or stem.startswith(f'{class_name}_'):
+            return class_name
+    raise ValueError(f'Cannot infer class from filename: {stem}')
+
+
 class AnimalDataset(Dataset):
-    def __init__(self, file_list, transform=None):
-        self.file_list = file_list
+    def __init__(self, rows, transform=None, is_test=False):
+        self.rows = list(rows)
         self.transform = transform
+        self.is_test = is_test
 
     def __len__(self):
-        return len(self.file_list)
+        return len(self.rows)
 
     def __getitem__(self, idx):
-        rel_path, label = self.file_list[idx]
-        image = Image.open(ROOT / rel_path).convert('RGB')
-        if self.transform:
+        path, label = self.rows[idx]
+        with Image.open(path) as image_file:
+            image = image_file.convert('RGB')
+        if self.transform is not None:
             image = self.transform(image)
-        return image, label
+        if self.is_test:
+            return image, path.name
+        return image, int(label)
 
 
-# простая CNN: 3 сверточных блока (128x128 -> 16x16) + полносвязный классификатор
-class SimpleCNN(nn.Module):
-    def __init__(self, num_classes: int):
-        super().__init__()
-        self.backbone = nn.Sequential(
-            nn.Conv2d(3, 32, 3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(32, 64, 3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-            nn.Conv2d(64, 128, 3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2),
-        )
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(128 * 16 * 16, 256),
-            nn.ReLU(),
-            nn.Dropout(0.3),  # регуляризация от переобучения
-            nn.Linear(256, num_classes),
-        )
-
-    def forward(self, x):
-        x = self.backbone(x)
-        return self.classifier(x)
-
-
-def build_dataset_rows():
-    # собираем пары (путь к картинке, индекс класса) из подпапок или из префиксов файлов
+def build_rows(class_names, internal_ids):
     rows = []
-    subdirs = [p for p in TRAIN_DIR.iterdir() if p.is_dir()]
-    if subdirs:
-        for class_name, idx in CLASS_TO_IDX.items():
-            class_dir = TRAIN_DIR / class_name
-            for image_path in sorted(class_dir.iterdir()):
+    class_dirs = [TRAIN_DIR / name for name in class_names]
+    if all(path.is_dir() for path in class_dirs):
+        for class_name in class_names:
+            for image_path in sorted((TRAIN_DIR / class_name).iterdir()):
                 if image_path.is_file() and image_path.suffix.lower() in IMAGE_EXTS:
-                    rows.append((str(image_path.relative_to(ROOT)), idx))
+                    rows.append((image_path, internal_ids[class_name]))
     else:
         for image_path in sorted(TRAIN_DIR.iterdir()):
             if image_path.is_file() and image_path.suffix.lower() in IMAGE_EXTS:
-                class_name = image_path.stem.split('_')[0]
-                rows.append((str(image_path.relative_to(ROOT)), CLASS_TO_IDX[class_name]))
+                class_name = class_from_filename(image_path.stem, class_names)
+                rows.append((image_path, internal_ids[class_name]))
+    if not rows:
+        raise RuntimeError(f'No training images found under {TRAIN_DIR}')
     return rows
 
 
-def main():
-    set_seed()
-    rows = build_dataset_rows()
-    # делим выборку на train и val (85% / 15%) с сохранением баланса классов
-    train_rows, val_rows = train_test_split(
-        rows,
-        test_size=0.15,
-        stratify=[label for _, label in rows],
-        random_state=42,
-    )
-
-    # приводим картинки к 128x128 и нормализуем под статистики ImageNet
-    transform = transforms.Compose([
-        transforms.Resize((128, 128)),
+def build_transforms(image_size: int):
+    mean = (0.485, 0.456, 0.406)
+    std = (0.229, 0.224, 0.225)
+    train_transform = transforms.Compose([
+        transforms.RandomResizedCrop(
+            image_size, scale=(0.65, 1.0), ratio=(0.8, 1.25),
+            interpolation=transforms.InterpolationMode.BICUBIC,
+        ),
+        transforms.RandomHorizontalFlip(p=0.5),
+        transforms.ColorJitter(brightness=0.18, contrast=0.18, saturation=0.16, hue=0.02),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[
-                             0.229, 0.224, 0.225]),
+        transforms.Normalize(mean, std),
+        transforms.RandomErasing(p=0.1, scale=(0.02, 0.12)),
     ])
+    eval_transform = transforms.Compose([
+        transforms.Resize(int(image_size * 1.14), interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.CenterCrop(image_size),
+        transforms.ToTensor(),
+        transforms.Normalize(mean, std),
+    ])
+    return train_transform, eval_transform
 
-    train_loader = DataLoader(AnimalDataset(
-        train_rows, transform), batch_size=32, shuffle=True)
-    val_loader = DataLoader(AnimalDataset(
-        val_rows, transform), batch_size=32, shuffle=False)
 
-    # берем GPU, если доступен, иначе обучаем на CPU
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = SimpleCNN(len(CLASS_NAMES)).to(device)
-    criterion = nn.CrossEntropyLoss()
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
+def build_model(num_classes: int, pretrained: bool):
+    weights = ResNet18_Weights.DEFAULT if pretrained else None
+    try:
+        model = resnet18(weights=weights)
+    except Exception as exc:
+        if not pretrained:
+            raise
+        print(f'Warning: pretrained weights unavailable ({exc}); using random initialization.')
+        model = resnet18(weights=None)
+    in_features = model.fc.in_features
+    model.fc = nn.Sequential(nn.Dropout(p=0.35), nn.Linear(in_features, num_classes))
+    return model
 
-    best_val_acc = 0.0
-    best_state = None
 
-    # основной цикл обучения (15 эпох)
-    for epoch in range(1, 16):
-        model.train()
-        running_loss = 0.0
-        for images, labels in train_loader:
-            images, labels = images.to(device), labels.to(device)
-            optimizer.zero_grad()  # обнуляем градиенты с прошлого шага
-            outputs = model(images)
-            loss = criterion(outputs, labels)
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item() * images.size(0)
+def run_epoch(model, loader, criterion, device, optimizer=None):
+    training = optimizer is not None
+    model.train(training)
+    loss_sum = 0.0
+    correct = 0
+    total = 0
+    context = torch.enable_grad() if training else torch.inference_mode()
+    with context:
+        for images, labels in loader:
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+            logits = model(images)
+            loss = criterion(logits, labels)
+            if training:
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+                optimizer.step()
+            loss_sum += loss.item() * images.size(0)
+            correct += (logits.argmax(dim=1) == labels).sum().item()
+            total += labels.size(0)
+    return loss_sum / max(total, 1), correct / max(total, 1)
 
-        # проверяем точность на валидации без подсчета градиентов
-        model.eval()
-        correct = 0
-        total = 0
-        with torch.no_grad():
-            for images, labels in val_loader:
-                images, labels = images.to(device), labels.to(device)
-                logits = model(images)
-                preds = logits.argmax(dim=1)
-                correct += (preds == labels).sum().item()
-                total += labels.size(0)
 
-        val_acc = correct / total if total else 0.0
-        print(
-            f'Epoch {epoch:02d} | loss={running_loss / len(train_rows):.4f} | val_acc={val_acc:.4f}')
-
-        # запоминаем лучшие веса по точности на валидации
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-
-    if best_state is not None:
-        model.load_state_dict(best_state)
-
-    # сохраняем веса обученной модели локально
-    model_path = ROOT / 'cnn_animal_model.pth'
-    torch.save(model.state_dict(), model_path)
-
-    # прогоняем тестовые изображения и сохраняем предсказания в csv
-    model.eval()
-    test_files = sorted(
-        p.name for p in TEST_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+def main(args):
+    set_seed(args.seed)
+    class_names, internal_ids, output_ids = discover_classes()
+    rows = build_rows(class_names, internal_ids)
+    labels = [label for _, label in rows]
+    train_rows, val_rows = train_test_split(
+        rows, test_size=args.val_ratio, stratify=labels, random_state=args.seed
     )
-    preds = []
-    with torch.no_grad():
-        for file_name in test_files:
-            image = Image.open(TEST_DIR / file_name).convert('RGB')
-            # добавляем размерность батча перед подачей в модель
-            image = transform(image).unsqueeze(0).to(device)
-            logits = model(image)
-            pred_idx = logits.argmax(dim=1).item()
-            preds.append({'FILE_NAME': file_name, 'TARGET': pred_idx})
+    train_transform, eval_transform = build_transforms(args.image_size)
+    pin_memory = torch.cuda.is_available()
 
-    pd.DataFrame(preds).to_csv(OUTPUT_CSV, index=False)
-    print(f'Saved predictions to {OUTPUT_CSV} with {len(preds)} rows')
+    counts = Counter(label for _, label in train_rows)
+    # Mild class balancing reduces bias toward the largest species without
+    # letting a handful of rare examples dominate training.
+    sample_weights = torch.tensor(
+        [1.0 / np.sqrt(counts[label]) for _, label in train_rows], dtype=torch.double
+    )
+    sampler = WeightedRandomSampler(
+        sample_weights, num_samples=len(sample_weights), replacement=True
+    )
+    train_loader = DataLoader(
+        AnimalDataset(train_rows, train_transform), batch_size=args.batch_size,
+        sampler=sampler, num_workers=args.workers, pin_memory=pin_memory,
+        persistent_workers=args.workers > 0,
+    )
+    val_loader = DataLoader(
+        AnimalDataset(val_rows, eval_transform), batch_size=args.batch_size,
+        shuffle=False, num_workers=args.workers, pin_memory=pin_memory,
+        persistent_workers=args.workers > 0,
+    )
 
-    # копируем веса и submission.csv на Google Диск
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = build_model(len(class_names), pretrained=not args.no_pretrained).to(device)
+    optimizer = torch.optim.AdamW(
+        [
+            {'params': [p for name, p in model.named_parameters() if not name.startswith('fc.')],
+             'lr': args.backbone_lr},
+            {'params': model.fc.parameters(), 'lr': args.head_lr},
+        ],
+        weight_decay=1e-4,
+    )
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='max', factor=0.3, patience=3, min_lr=1e-6
+    )
+
+    best_val_acc = -1.0
+    best_state = None
+    stale_epochs = 0
+    print(
+        f'device={device} | classes={len(class_names)} | train={len(train_rows)} '
+        f'| val={len(val_rows)} | pretrained={not args.no_pretrained}'
+    )
+    for epoch in range(1, args.epochs + 1):
+        train_loss, train_acc = run_epoch(
+            model, train_loader, criterion, device, optimizer=optimizer
+        )
+        val_loss, val_acc = run_epoch(model, val_loader, criterion, device)
+        scheduler.step(val_acc)
+        print(
+            f'Epoch {epoch:03d}/{args.epochs} | '
+            f'train_loss={train_loss:.4f} train_acc={train_acc:.4f} | '
+            f'val_loss={val_loss:.4f} val_acc={val_acc:.4f} | '
+            f'lr={optimizer.param_groups[0]["lr"]:.2e}'
+        )
+        if val_acc > best_val_acc + 1e-5:
+            best_val_acc = val_acc
+            best_state = {key: value.detach().cpu().clone()
+                          for key, value in model.state_dict().items()}
+            stale_epochs = 0
+        else:
+            stale_epochs += 1
+            if stale_epochs >= args.patience:
+                print(f'Early stopping (best val_acc={best_val_acc:.4f})')
+                break
+
+    if best_state is None:
+        raise RuntimeError('Training produced no valid checkpoint')
+    model.load_state_dict(best_state)
+    torch.save(model.state_dict(), MODEL_PATH)
+    MAPPING_PATH.write_text(
+        json.dumps({'class_names': class_names, 'submission_ids': output_ids}, indent=2),
+        encoding='utf-8',
+    )
+
+    test_files = sorted(
+        path for path in TEST_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTS
+    )
+    test_loader = DataLoader(
+        AnimalDataset([(path, -1) for path in test_files], eval_transform, is_test=True),
+        batch_size=args.batch_size, shuffle=False, num_workers=args.workers,
+        pin_memory=pin_memory, persistent_workers=args.workers > 0,
+    )
+    model.eval()
+    predictions = []
+    with torch.inference_mode():
+        for images, file_names in test_loader:
+            images = images.to(device, non_blocking=True)
+            logits = (model(images) + model(torch.flip(images, dims=(-1,)))) * 0.5
+            predicted_ids = logits.argmax(dim=1).cpu().tolist()
+            predictions.extend(
+                {'FILE_NAME': name, 'TARGET': output_ids[class_names[idx]]}
+                for name, idx in zip(file_names, predicted_ids)
+            )
+
+    pd.DataFrame(predictions, columns=['FILE_NAME', 'TARGET']).to_csv(OUTPUT_CSV, index=False)
+    print(f'best_val_acc={best_val_acc:.4f} | saved {len(predictions)} rows to {OUTPUT_CSV}')
     save_results_to_gdrive(
         'CV_02_animal_classification',
-        [model_path, OUTPUT_CSV],
+        [MODEL_PATH, MAPPING_PATH, OUTPUT_CSV],
     )
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='Fine-tune ResNet-18 for animal classification.')
+    parser.add_argument('--epochs', type=int, default=60)
+    parser.add_argument('--patience', type=int, default=12)
+    parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--image-size', type=int, default=224)
+    parser.add_argument('--workers', type=int, default=2)
+    parser.add_argument('--backbone-lr', type=float, default=1e-4)
+    parser.add_argument('--head-lr', type=float, default=8e-4)
+    parser.add_argument('--val-ratio', type=float, default=0.2)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--no-pretrained', action='store_true')
+    return parser.parse_args()
 
 
 if __name__ == '__main__':
-    main()
+    main(parse_args())

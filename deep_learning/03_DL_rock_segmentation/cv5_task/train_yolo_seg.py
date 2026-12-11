@@ -1,5 +1,6 @@
-# Instance-сегментация фрагментов горной породы (класс stone) с помощью YOLOv8-seg
+# Fine-tune YOLOv8-seg for instance segmentation of rock fragments.
 
+import argparse
 import csv
 import json
 import math
@@ -11,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-# ищем gdrive_utils.py в родительских папках, чтобы скрипт работал при любой глубине вложенности
 for parent in Path(__file__).resolve().parents:
     if (parent / 'gdrive_utils.py').exists():
         if str(parent) not in sys.path:
@@ -19,7 +19,6 @@ for parent in Path(__file__).resolve().parents:
         break
 from gdrive_utils import save_results_to_gdrive
 
-# папка скрипта и пути к данным/конфигу/посылке
 ROOT = Path(__file__).resolve().parent
 TRAIN_JSON = ROOT / 'train.json'
 TRAIN_IMG_DIR = ROOT / 'train'
@@ -29,165 +28,233 @@ DATA_YAML = ROOT / 'rock_segment.yaml'
 SUBMISSION_CSV = ROOT / 'submission.csv'
 
 
+def _split_is_ready(split: str) -> bool:
+    image_dir = DATASET_DIR / split / 'images'
+    label_dir = DATASET_DIR / split / 'labels'
+    images = list(image_dir.glob('*')) if image_dir.is_dir() else []
+    labels = list(label_dir.glob('*.txt')) if label_dir.is_dir() else []
+    # Empty label files are valid for images with no visible objects.
+    return bool(images) and len(images) == len(labels)
+
+
 def prepare_yolo_dataset(val_ratio: float = 0.15, seed: int = 42):
-    # конвертируем COCO-аннотации из train.json в формат YOLOv8-seg (train/val split)
     if not TRAIN_JSON.exists():
         raise FileNotFoundError(f'Не найден файл разметки: {TRAIN_JSON}')
-
-    # проверяем, что train.json это настоящий JSON, а не Git LFS указатель
     first_line = TRAIN_JSON.open('r', encoding='utf-8').readline()
     if first_line.startswith('version https://git-lfs.github.com'):
         raise RuntimeError('train.json является указателем Git LFS — выполните git lfs pull')
 
-    if (DATASET_DIR / 'train' / 'labels').exists() and any((DATASET_DIR / 'train' / 'labels').glob('*.txt')):
-        print('Датасет YOLO уже сконвертирован, пропускаем конвертацию')
+    if _split_is_ready('train') and _split_is_ready('val'):
+        print('YOLO train/val уже подготовлены, пропускаем конвертацию')
         return
 
-    with open(TRAIN_JSON, 'r', encoding='utf-8') as f:
-        coco = json.load(f)
+    with TRAIN_JSON.open('r', encoding='utf-8') as file:
+        coco = json.load(file)
 
-    # группируем полигоны по image_id
-    anns_by_img = {}
-    for ann in coco['annotations']:
-        anns_by_img.setdefault(ann['image_id'], []).append(ann)
+    annotations_by_image = {}
+    for annotation in coco.get('annotations', []):
+        annotations_by_image.setdefault(annotation['image_id'], []).append(annotation)
 
-    images = [img for img in coco['images'] if (TRAIN_IMG_DIR / img['file_name']).exists()]
+    images = [
+        image for image in coco.get('images', [])
+        if (TRAIN_IMG_DIR / image['file_name']).is_file()
+    ]
+    if len(images) < 2:
+        raise RuntimeError(f'Need at least two annotated images; found {len(images)}')
+
     rng = random.Random(seed)
     rng.shuffle(images)
+    n_val = min(len(images) - 1, max(1, round(len(images) * val_ratio)))
+    splits = {'val': images[:n_val], 'train': images[n_val:]}
 
-    n_val = max(1, int(len(images) * val_ratio))
-    splits = {
-        'val': images[:n_val],
-        'train': images[n_val:],
-    }
+    # Clear stale generated folders only; source images/JSON are never touched.
+    for split_name in splits:
+        split_dir = DATASET_DIR / split_name
+        if split_dir.exists():
+            shutil.rmtree(split_dir)
 
     for split_name, split_images in splits.items():
-        img_out = DATASET_DIR / split_name / 'images'
-        lbl_out = DATASET_DIR / split_name / 'labels'
-        img_out.mkdir(parents=True, exist_ok=True)
-        lbl_out.mkdir(parents=True, exist_ok=True)
+        image_out = DATASET_DIR / split_name / 'images'
+        label_out = DATASET_DIR / split_name / 'labels'
+        image_out.mkdir(parents=True, exist_ok=True)
+        label_out.mkdir(parents=True, exist_ok=True)
 
         for info in split_images:
-            fname = info['file_name']
-            w, h = info['width'], info['height']
-            src = TRAIN_IMG_DIR / fname
-            shutil.copyfile(src, img_out / fname)
+            filename = info['file_name']
+            width = int(info['width'])
+            height = int(info['height'])
+            if width <= 0 or height <= 0:
+                raise ValueError(f'Invalid image dimensions for {filename}: {width}x{height}')
+            shutil.copyfile(TRAIN_IMG_DIR / filename, image_out / filename)
 
             lines = []
-            for ann in anns_by_img.get(info['id'], []):
-                for polygon in ann.get('segmentation', []):
-                    if not isinstance(polygon, list) or len(polygon) < 6:
+            for annotation in annotations_by_image.get(info['id'], []):
+                segmentation = annotation.get('segmentation', [])
+                # COCO polygon annotations are a list of flat [x0,y0,...] arrays.
+                # RLE-style dict segmentations require pycocotools and cannot be
+                # represented directly by YOLO's polygon labels.
+                if not isinstance(segmentation, list):
+                    continue
+                for polygon in segmentation:
+                    if not isinstance(polygon, list) or len(polygon) < 6 or len(polygon) % 2:
                         continue
                     coords = []
-                    for i in range(0, len(polygon), 2):
-                        nx = min(1.0, max(0.0, polygon[i] / w))
-                        ny = min(1.0, max(0.0, polygon[i + 1] / h))
-                        coords.append(f'{nx:.6f} {ny:.6f}')
-                    lines.append('0 ' + ' '.join(coords))
+                    for index in range(0, len(polygon), 2):
+                        x = min(1.0, max(0.0, float(polygon[index]) / width))
+                        y = min(1.0, max(0.0, float(polygon[index + 1]) / height))
+                        coords.extend((x, y))
+                    # Drop degenerate contours after clipping.
+                    if len(coords) >= 6 and len(set(zip(coords[::2], coords[1::2]))) >= 3:
+                        point_text = ' '.join(f'{value:.6f}' for value in coords)
+                        lines.append('0 ' + point_text)
 
-            (lbl_out / f'{Path(fname).stem}.txt').write_text('\n'.join(lines), encoding='utf-8')
+            (label_out / f'{Path(filename).stem}.txt').write_text(
+                '\n'.join(lines), encoding='utf-8'
+            )
 
     print(f'Сконвертировано: train={len(splits["train"])}, val={len(splits["val"])}')
 
 
 def write_data_yaml():
-    # создаем yaml с путями к сконвертированному датасету и классом stone
+    if not _split_is_ready('train') or not _split_is_ready('val'):
+        raise RuntimeError('YOLO train/val folders are incomplete; prepare the dataset first')
     data = {
-        'path': str(DATASET_DIR.as_posix()),
+        'path': str(DATASET_DIR.resolve().as_posix()),
         'train': 'train/images',
         'val': 'val/images',
         'nc': 1,
-        'names': {'0': 'stone'},
+        'names': ['stone'],
     }
-    DATA_YAML.write_text(yaml.safe_dump(
-        data, sort_keys=False), encoding='utf-8')
+    DATA_YAML.write_text(yaml.safe_dump(data, sort_keys=False), encoding='utf-8')
     print(f'Wrote {DATA_YAML}')
 
 
-def _simplify_and_close(points, max_points: int = 60):
-    # прореживаем полигон и замыкаем контур (первая точка == последняя)
+def _simplify_polygon(points, max_points: int = 100):
+    points = np.asarray(points, dtype=float)
     if len(points) > max_points:
         step = math.ceil(len(points) / max_points)
         points = points[::step]
-    pts = list(points)
-    if len(pts) > 0 and (pts[-1][0] != pts[0][0] or pts[-1][1] != pts[0][1]):
-        pts.append(pts[0])
-    return pts
+    # YOLO labels do not need a repeated last==first vertex.
+    if len(points) > 1 and np.allclose(points[0], points[-1]):
+        points = points[:-1]
+    return points
 
 
-def predict_test(best_model: Path):
-    # предсказываем полигоны камней на test_score и формируем submission.csv
+def predict_test(best_model: Path, args):
     from ultralytics import YOLO
 
-    if not best_model.exists() or not TEST_IMG_DIR.exists():
-        return
+    if not best_model.is_file():
+        raise FileNotFoundError(f'Best YOLO checkpoint not found: {best_model}')
+    if not TEST_IMG_DIR.is_dir():
+        raise FileNotFoundError(f'Test image directory not found: {TEST_IMG_DIR}')
 
     model = YOLO(str(best_model))
     results = model.predict(
         source=str(TEST_IMG_DIR),
-        imgsz=640,
-        conf=0.4,
+        imgsz=args.imgsz,
+        conf=args.conf,
         iou=0.6,
         max_det=1000,
         save=True,
         project=str(ROOT / 'runs'),
         name='segmentation_predict',
         exist_ok=True,
+        augment=True,
+        verbose=False,
     )
 
     rows = [['FILE_NAME', 'CONFIDENCE', 'TARGET']]
-    for res in results:
-        fname = Path(res.path).name
-        if res.masks is None or res.masks.xy is None:
+    for result in results:
+        filename = Path(result.path).name
+        if result.masks is None or result.masks.xy is None:
             continue
-        h, w = res.orig_shape[0], res.orig_shape[1]
-        confs = res.boxes.conf
-        for i, mask_xy in enumerate(res.masks.xy):
-            poly = _simplify_and_close(np.asarray(mask_xy, dtype=float))
-            if len(poly) < 3:
+        height, width = result.orig_shape
+        confidences = result.boxes.conf
+        for index, polygon_xy in enumerate(result.masks.xy):
+            polygon = _simplify_polygon(polygon_xy)
+            if len(polygon) < 3:
                 continue
             coords = []
-            for px, py in poly:
-                nx = min(1.0, max(0.0, px / w))
-                ny = min(1.0, max(0.0, py / h))
-                coords.append(f'{nx:.6f} {ny:.6f}')
-            rows.append([fname, f'{float(confs[i]):.4f}', '0 ' + ' '.join(coords)])
+            for x, y in polygon:
+                coords.extend((
+                    f'{min(1.0, max(0.0, x / width)):.6f}',
+                    f'{min(1.0, max(0.0, y / height)):.6f}',
+                ))
+            rows.append([
+                filename,
+                f'{float(confidences[index]):.4f}',
+                '0 ' + ' '.join(coords),
+            ])
 
-    with open(SUBMISSION_CSV, 'w', newline='', encoding='utf-8') as f:
-        csv.writer(f).writerows(rows)
+    with SUBMISSION_CSV.open('w', newline='', encoding='utf-8') as file:
+        csv.writer(file).writerows(rows)
     print(f'Saved predictions to {SUBMISSION_CSV} ({len(rows) - 1} objects)')
 
 
-def main():
-    prepare_yolo_dataset()
-    write_data_yaml()
-
+def train(args):
     from ultralytics import YOLO
 
-    # загружаем предобученную сегментационную модель yolov8n-seg и дообучаем 50 эпох
-    model = YOLO('yolov8n-seg.pt')
+    prepare_yolo_dataset(val_ratio=args.val_ratio, seed=args.seed)
+    write_data_yaml()
+    model = YOLO(args.model)
     model.train(
         data=str(DATA_YAML),
-        epochs=50,
-        imgsz=640,
-        batch=8,
+        epochs=args.epochs,
+        imgsz=args.imgsz,
+        batch=args.batch_size,
+        workers=args.workers,
+        device=args.device,
+        seed=args.seed,
+        patience=args.patience,
+        optimizer='AdamW',
+        lr0=0.001,
+        lrf=0.01,
+        cos_lr=True,
+        close_mosaic=15,
+        # Moderate, task-appropriate augmentation for the small rock dataset.
+        hsv_h=0.01,
+        hsv_s=0.45,
+        hsv_v=0.35,
+        degrees=12.0,
+        translate=0.08,
+        scale=0.4,
+        fliplr=0.5,
+        flipud=0.5,
+        mosaic=0.7,
+        mixup=0.0,
+        copy_paste=0.1,
         project=str(ROOT / 'runs'),
         name='segmentation',
         exist_ok=True,
+        save=True,
+        save_period=10,
+        plots=True,
+        verbose=True,
     )
 
-    # путь к лучшим весам, которые сохранит ultralytics
     best_model = ROOT / 'runs' / 'segmentation' / 'weights' / 'best.pt'
     print(f'Best model: {best_model}')
-
-    predict_test(best_model)
-
-    # копируем конфиг, всю папку runs (веса, графики, предсказания) и submission.csv на Google Диск
+    predict_test(best_model, args)
     save_results_to_gdrive(
         'DL_03_rock_segmentation',
         [DATA_YAML, ROOT / 'runs', SUBMISSION_CSV],
     )
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description='Train YOLOv8-seg on the rock dataset.')
+    parser.add_argument('--model', default='yolov8s-seg.pt')
+    parser.add_argument('--epochs', type=int, default=180)
+    parser.add_argument('--patience', type=int, default=35)
+    parser.add_argument('--imgsz', type=int, default=960)
+    parser.add_argument('--batch-size', type=int, default=4)
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--device', default=None, help='CUDA device (e.g. 0) or cpu')
+    parser.add_argument('--conf', type=float, default=0.15)
+    parser.add_argument('--val-ratio', type=float, default=0.15)
+    parser.add_argument('--seed', type=int, default=42)
+    return parser.parse_args()
+
+
 if __name__ == '__main__':
-    main()
+    train(parse_args())

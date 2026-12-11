@@ -20,12 +20,12 @@
 
 В директории представлены два файла:
 
-1. [`train_cnn.py`](cv2%20classification%20animal/train_cnn.py) — скрипт обучения и инференса на PyTorch:
-   - **Препроцессинг:** приведение изображений к размеру `128×128`, перевод в тензор и нормализация со статистиками ImageNet (`mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`).
-   - **Разбиение данных:** стратифицированный split `85% / 15%` на `train` и `val` (`random_state=42`).
-   - **Архитектура `SimpleCNN`:** 3 свёрточных блока (`Conv2d(3→32→64→128, kernel_size=3, padding=1)` + `ReLU` + `MaxPool2d(2)`) и полносвязная голова (`Flatten` → `Linear(128×16×16, 256)` → `ReLU` → `Dropout(0.3)` → `Linear(256, num_classes)`).
-   - **Обучение:** `CrossEntropyLoss`, `Adam(lr=1e-3)`, `batch_size=32`, `15` эпох, автоматический выбор GPU/CPU, сохранение весов в `cnn_animal_model.pth` и предсказаний для `test_new/` в `submission.csv` (с автовыгрузкой на Google Диск).
-   - *Примечание:* текущая реализация `build_dataset_rows()` в скрипте ориентирована на структуру `train/<class_name>/*.jpg`, тогда как в выгруженной папке `train/` файлы лежат плоско с префиксом класса в имени.
+1. [`train_cnn.py`](cv2%20classification%20animal/train_cnn.py) — transfer-learning пайплайн на PyTorch:
+   - Поддерживает подпапки классов и плоские имена `<class>_<id>.jpg`; если присутствует `class_names.csv`, использует его `label`/`target` для точных ID в посылке.
+   - Стратифицированное разбиение `80% / 20%`; `ResNet18` с ImageNet-весами, вход `224×224`, умеренные spatial/color аугментации и мягкое балансирование редких классов.
+   - `AdamW` с разными learning rate для backbone и классификационной головы, scheduler по validation accuracy, early stopping и выбор лучшего checkpoint.
+   - TTA по горизонтальному отражению; артефакты — `animal_cv2_model.pth`, `class_mapping.json` и `submission.csv`.
+   - Если весов ImageNet нет локально и загрузка недоступна, выводится предупреждение и включается fallback на обучение с нуля; для лучшего качества нужен доступный pretrained checkpoint.
 2. [`cv-classification2.ipynb`](cv2%20classification%20animal/cv-classification2.ipynb) — исследовательский ноутбук для работы с плоской структурой данных:
    - Класс `CustomDataset`, читающий маппинг `class_names.csv` и извлекающий метку класса из префикса имени файла (`file_name.split("_")[0]`).
    - Сборка `DataLoader` и визуализация батча с денормализацией (`imshow`).

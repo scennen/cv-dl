@@ -27,10 +27,11 @@
 
 В работе представлены два подхода к детекции кратеров:
 
-1. [`train_yolo.py`](cv4%20detection%20craters/train_yolo.py) — обучение **YOLOv8n** (`ultralytics`):
-   - Скрипт автоматически создаёт конфигурационный файл `crater_data.yaml` (`nc: 1`, `names: {'0': 'crater'}`).
-   - Запускает дообучение предобученной модели `yolov8n.pt`: `100` эпох, `imgsz=640`, `batch=8`.
-   - Сохраняет лучшие веса в `runs/crater_detection/weights/best.pt`.
+1. [`train_yolo.py`](cv4%20detection%20craters/train_yolo.py) — дообучение **предобученной YOLOv8s** (`ultralytics`):
+   - Скрипт создаёт YAML с абсолютными путями к отдельным train/validation наборам.
+   - Стартовые настройки: до `200` эпох (early stopping, patience `40`), `imgsz=960`, `batch=4`, AdamW + cosine schedule; повороты/отражения учитывают отсутствие фиксированной ориентации кратеров.
+   - Для RLE вместо заполнения всего bbox строится эллипс внутри рамки: это более подходящая аппроксимация маски круглого кратера, когда доступны только bbox-аннотации.
+   - Лучшие веса сохраняются в `runs/crater_detection/weights/best.pt`; параметры можно менять через CLI, например `--imgsz 640 --batch-size 8`.
 2. [`rcnn-detected.ipynb`](cv4%20detection%20craters/rcnn-detected.ipynb) — детекция с помощью **Faster R-CNN**:
    - Датасет `CraterDataset` с конвертацией разметки из формата YOLO в координаты рамок.
    - Модель `fasterrcnn_mobilenet_v3_large_fpn` с заменой классификатора (`FastRCNNPredictor`) на `2` класса (`Background`, `Crater`).

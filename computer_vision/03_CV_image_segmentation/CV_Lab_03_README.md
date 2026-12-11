@@ -32,15 +32,15 @@ $$F1 = \frac{2 \cdot |GT \cap Pred|}{|GT| + |Pred|}$$
 
 В директории находятся два подхода к решению задачи:
 
-1. [`train_unet.py`](cv-3_task/train_unet.py) — самостоятельная реализация **U-Net** с нуля на PyTorch:
-   - **Датасет (`SegmentationDataset`):** парная загрузка RGB-изображений и одноканальных масок с бинаризацией по порогу `> 0.5`.
-   - **Архитектура (`UNet`, `DoubleConv`):** 4 уровня энкодера (`3→32→64→128→256`) с двумя свёртками `3×3` + `ReLU` и `MaxPool2d(2)`, 3 уровня декодера на `ConvTranspose2d` со skip-connections (`torch.cat`) и выходная свёртка `1×1`.
-   - **Обучение:** `BCEWithLogitsLoss`, оптимизатор `Adam(lr=1e-3)`, `batch_size=8`, `10` эпох, сохранение весов в `unet_model.pth`.
-   - **Инференс:** прогон тестовых изображений из `test_64/images/`, применение `sigmoid` + порог `0.5`, сохранение бинарных масок (`0`/`255`) в папку `predictions/` и автовыгрузка артефактов на Google Диск.
-2. [`cv3-template-prepare-predict.ipynb`](cv-3_task/cv3-template-prepare-predict.ipynb) — ноутбук с пайплайном на базе `segmentation_models_pytorch`:
-   - Разбиение `80% / 10% / 10%`, аугментации `Albumentations` (`ShiftScaleRotate`, нормализация ImageNet).
-   - Модель `smp.UnetPlusPlus(encoder_name="efficientnet-b1")`, `DiceLoss`, метрика `IoU`.
-   - Кодирование предсказанных масок в формат RLE (`rle_encode_tensor`) с проверкой round-trip (`encode ↔ decode`) и экспорт в `submission.csv`.
+1. [`train_unet.py`](cv-3_task/train_unet.py) — самостоятельная **U-Net** с обучением и validation-пайплайном:
+   - Корректно преобразует Oxford-IIIT Pet trimap (`1=питомец`, `2=граница`, `3=фон`) в foreground-маску. Старый порог по нормализованным grayscale-значениям превращал все классы `1/2/3` в нули, и модель училась предсказывать пустой фон.
+   - Пять уровней U-Net, синхронные flip/rotation аугментации для изображения и маски, размер `256×256`.
+   - Комбинация BCE + soft Dice, `AdamW`, scheduler по validation Dice, подбор порога бинаризации на validation и early stopping (до `60` эпох).
+   - Лучшие веса `unet_model.pth`, выбранный порог `best_threshold.txt`, TTA и маски/RLE для `test_64/images/`.
+2. [`cv3-template-prepare-predict.ipynb`](cv-3_task/cv3-template-prepare-predict.ipynb) — вариант с transfer learning `smp.UnetPlusPlus(efficientnet-b1)`:
+   - Та же корректная бинаризация (`mask == 1`), spatial/color аугментации и согласованный размер train/validation.
+   - Dice+BCE, меньший learning rate для ImageNet encoder, validation IoU, сохранение лучшего checkpoint и early stopping.
+   - RLE-кодирование с проверкой round-trip (`encode ↔ decode`) и экспорт в `submission.csv`.
 
 ---
 
