@@ -29,16 +29,14 @@
 Основной скрипт обучения и инференса — [`train_cnn.py`](dl1_animals/train_cnn.py):
 
 1. **Подготовка данных (`AnimalDataset`, `build_rows`):**
-   - Чтение маппинга классов из `label_map.csv` и сбор всех изображений из подпапок `train/`.
-   - Стратифицированное разбиение на `train` / `val` (`85% / 15%`, `random_state=42`).
-   - Приведение к размеру `128×128` и нормализация со статистиками ImageNet.
-2. **Архитектура `AnimalCNN`:**
-   - 3 свёрточных блока (`Conv2d(3→32→64→128, kernel_size=3, padding=1)` + `ReLU` + `MaxPool2d(2)`).
-   - Классификатор: `Flatten` → `Linear(128×16×16, 256)` → `ReLU` → `Dropout(0.3)` → `Linear(256, 10)`.
+   - Чтение класса и целевого ID из `label_map.csv`, сбор изображений из подпапок `train/`, стратифицированное разбиение `85% / 15%`.
+   - Вход `224×224`, ImageNet-нормализация, random resized crop, horizontal flip, color jitter и random erasing.
+   - Умеренное балансирование семплирования для редкого класса `cat`.
+2. **Архитектура:**
+   - Предобученная на ImageNet `ResNet50` с dropout и новой головой на 10 классов; backbone и голова обучаются с разными learning rate.
 3. **Обучение и инференс:**
-   - `CrossEntropyLoss`, оптимизатор `Adam(lr=1e-3)`, `batch_size=32`, `15` эпох.
-   - Сохранение лучшего чекпоинта по `val_acc` в `animal_model.pth`.
-   - Предсказание меток для `test/` и экспорт в `submission.csv`.
+   - `AdamW`, label smoothing, scheduler по validation accuracy, early stopping (до `40` эпох), сохранение лучшего checkpoint.
+   - TTA для исходного и зеркального изображения; `animal_model.pth`, `class_mapping.json` и `submission.csv` сохраняются локально и копируются на Google Диск.
 
 ---
 

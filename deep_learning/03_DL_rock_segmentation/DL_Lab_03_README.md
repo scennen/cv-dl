@@ -26,14 +26,11 @@
 
 В директории представлены скрипт обучения и полный ноутбук-пайплайн:
 
-1. [`train_yolo_seg.py`](cv5_task/train_yolo_seg.py) — скрипт обучения **YOLOv8n-seg** (`ultralytics`):
-   - Формирует конфигурационный файл `rock_segment.yaml` с путями к данным и описанием класса `stone`.
-   - Загружает предобученную модель `yolov8n-seg.pt` и дообучает её (`50` эпох, `imgsz=640`, `batch=8`).
-   - Сохраняет лучшие веса в `runs/segmentation/weights/best.pt`.
-2. [`pipeline_yolo_seg.ipynb`](cv5_task/pipeline_yolo_seg.ipynb) — полный ноутбук от разбора данных до посылки:
-   - Анализ статистики COCO-аннотаций (`train.json`) и визуализация полигонов на изображениях.
-   - Конвертация разметки из формата COCO JSON в формат YOLOv8-seg (`.txt` с нормализованными координатами вершин контура).
-   - Обучение `YOLOv8-seg`, анализ графиков (`results.png`), инференс на `test_score/` и визуализация предсказанных масок.
+1. [`train_yolo_seg.py`](cv5_task/train_yolo_seg.py) — скрипт обучения **YOLOv8s-seg** (`ultralytics`):
+   - Конвертирует COCO-полигоны в YOLO и делает воспроизводимый image-level `85/15` train/validation split; проверяет наличие обоих split и не принимает указатель Git LFS за JSON.
+   - Дообучает предобученную `yolov8s-seg.pt` до `180` эпох (`imgsz=960`, `batch=4`), с early stopping, cosine learning-rate schedule и умеренными сегментационными аугментациями.
+   - Сохраняет лучшие веса в `runs/segmentation/weights/best.pt`; `--epochs`, `--imgsz`, `--batch-size`, `--device` и `--conf` можно менять в CLI.
+2. [`pipeline_yolo_seg.ipynb`](cv5_task/pipeline_yolo_seg.ipynb) — полный ноутбук от разбора данных до посылки: с отдельным validation split (не теми же train-изображениями, как раньше), checkpoint-путём, согласованным с обучением, и обновлёнными параметрами обучения.
 
 ---
 

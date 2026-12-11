@@ -1,1 +1,2 @@
+# DL03 COCO annotations exceed GitHub's regular-file size limit.
 deep_learning/03_DL_rock_segmentation/cv5_task/train.json filter=lfs diff=lfs merge=lfs -text
