@@ -6,3 +6,19 @@ __pycache__/
 *.pyo
 *.pyd
 .ipynb_checkpoints/
+
+# Training outputs (keep predictions and checkpoints out of the source tree).
+**/runs/
+**/wandb/
+**/predictions/
+/deep_learning/03_DL_rock_segmentation/cv5_task/dataset/
+**/submission.csv
+**/class_mapping.json
+**/best_threshold.txt
+**/crater_data.yaml
+**/rock_segment.yaml
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.download

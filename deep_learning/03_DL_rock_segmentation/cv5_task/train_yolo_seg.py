@@ -40,8 +40,9 @@ def _split_is_ready(split: str) -> bool:
 def prepare_yolo_dataset(val_ratio: float = 0.15, seed: int = 42):
     if not TRAIN_JSON.exists():
         raise FileNotFoundError(f'Не найден файл разметки: {TRAIN_JSON}')
-    first_line = TRAIN_JSON.open('r', encoding='utf-8').readline()
-    if first_line.startswith('version https://git-lfs.github.com'):
+    with TRAIN_JSON.open('rb') as file:
+        prefix = file.read(128)
+    if prefix.startswith(b'version https://git-lfs.github.com'):
         raise RuntimeError('train.json является указателем Git LFS — выполните git lfs pull')
 
     if _split_is_ready('train') and _split_is_ready('val'):
